@@ -26,11 +26,42 @@ COUNTRY_CODE = "BE"
 app = typer.Typer()
 
 
+def deduplicate_prices(prices):
+    """
+    Collapse duplicate timestamps in a day-ahead price series.
+
+    ENTSO-E occasionally publishes two overlapping TimeSeries for the same
+    quarter-hour: the real auction result plus a spurious all-zero
+    placeholder curve. When duplicates disagree, keep the non-zero value;
+    a duplicate group that is entirely zero is left as-is.
+
+    Args:
+        prices: pandas Series with (possibly duplicated) timestamp index
+
+    Returns:
+        pandas Series with a unique timestamp index
+    """
+    if prices.index.is_unique:
+        return prices
+
+    def pick(group):
+        nonzero = group[group != 0]
+        return nonzero.iloc[0] if len(nonzero) else group.iloc[0]
+
+    duplicated_count = prices.index.duplicated().sum()
+    logger.warning(
+        f"Found {duplicated_count} duplicate timestamps in price series; "
+        "keeping non-zero value where duplicates disagree"
+    )
+
+    return prices.groupby(level=0).agg(pick).sort_index()
+
+
 def fetch_day_ahead_prices(client, country_code, start, end):
     """Fetch day-ahead prices from ENTSO-E API."""
     try:
         prices = client.query_day_ahead_prices(country_code, start=start, end=end)
-        return prices
+        return deduplicate_prices(prices) if prices is not None else prices
     except Exception as e:
         logger.error(f"Error fetching prices: {e}", exc_info=True)
         return None
