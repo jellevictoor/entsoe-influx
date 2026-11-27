@@ -105,9 +105,7 @@ def query_prices(country_code: str = None, tax: float = 0.0) -> List[PriceEntry]
             end_time = end_timestamp.isoformat().replace("+00:00", "Z")
 
             prices.append(
-                PriceEntry(
-                    start=start_time, end=end_time, value=round(price_with_tax, 2)
-                )
+                PriceEntry(start=start_time, end=end_time, value=price_with_tax)
             )
 
         return prices
