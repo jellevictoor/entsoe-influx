@@ -11,7 +11,12 @@ import requests
 from typer.testing import CliRunner
 
 from entsoe_influx import main as importer
-from entsoe_influx.main import app, fetch_day_ahead_prices, price_window
+from entsoe_influx.main import (
+    app,
+    fetch_day_ahead_prices,
+    price_window,
+    quarter_hours,
+)
 
 BRUSSELS = "Europe/Brussels"
 
@@ -28,10 +33,20 @@ CLI_ARGS = [
 ]
 
 
-def server_error(status):
+def server_error(status, body=""):
     response = requests.Response()
     response.status_code = status
+    response._content = body.encode()
     return requests.HTTPError(f"{status} Server Error", response=response)
+
+
+# ENTSO-E reports its own backend timeouts as 400 (seen 2026-12-10).
+BACKEND_TIMEOUT_400 = server_error(
+    400,
+    "<Acknowledgement_MarketDocument><Reason><text>An unexpected error occurred: "
+    "I/O error on POST request: Timeout deadline: 5000 MILLISECONDS</text>"
+    "</Reason></Acknowledgement_MarketDocument>",
+)
 
 
 class FlakyClient:
@@ -96,6 +111,17 @@ def test_gives_up_after_the_last_attempt(prices):
         fetch_day_ahead_prices(client, "BE", *price_window(pd.Timestamp.now(tz="UTC")))
 
 
+def test_retries_entsoe_backend_timeouts_reported_as_400(prices):
+    client = FlakyClient([BACKEND_TIMEOUT_400], prices)
+
+    result = fetch_day_ahead_prices(
+        client, "BE", *price_window(pd.Timestamp.now(tz="UTC"))
+    )
+
+    assert len(client.calls) == 2
+    assert len(result) == 288
+
+
 def test_does_not_retry_client_errors(prices):
     client = FlakyClient([server_error(401)], prices)
 
@@ -132,8 +158,12 @@ def stub_clients(monkeypatch):
         def query_day_ahead_prices(self, *args, **kwargs):
             return type(self).query(*args, **kwargs)
 
+    StubEntsoe.imported = 0
     monkeypatch.setattr(importer, "InfluxDBClient", StubInflux)
     monkeypatch.setattr(importer, "EntsoePandasClient", StubEntsoe)
+    monkeypatch.setattr(
+        importer, "imported_quarter_hours", lambda *a, **kw: StubEntsoe.imported
+    )
     return StubEntsoe, written
 
 
@@ -169,3 +199,44 @@ def test_run_writes_prices_and_exits_zero(stub_clients, prices):
 
     assert result.exit_code == 0, result.output
     assert len(written[0]) == 288
+
+
+def test_run_is_a_no_op_when_tomorrow_is_already_imported(stub_clients):
+    entsoe, written = stub_clients
+    entsoe.imported = 96
+
+    def must_not_be_called(*args, **kwargs):
+        raise AssertionError("ENTSO-E queried although tomorrow is complete")
+
+    entsoe.query = staticmethod(must_not_be_called)
+
+    result = CliRunner().invoke(app, CLI_ARGS)
+
+    assert result.exit_code == 0, result.output
+    assert written == []
+
+
+def test_run_fetches_when_tomorrow_is_incomplete(stub_clients, prices):
+    entsoe, written = stub_clients
+    entsoe.imported = 40
+    entsoe.query = staticmethod(lambda *a, **kw: prices)
+
+    result = CliRunner().invoke(app, CLI_ARGS)
+
+    assert result.exit_code == 0, result.output
+    assert len(written) == 1
+
+
+def test_quarter_hours_in_a_day_follow_dst():
+    assert quarter_hours(pd.Timestamp("2026-12-11", tz=BRUSSELS)) == 96
+    assert quarter_hours(pd.Timestamp("2026-03-29", tz=BRUSSELS)) == 92
+    assert quarter_hours(pd.Timestamp("2026-10-25", tz=BRUSSELS)) == 100
+
+
+def test_window_ends_at_local_midnight_across_dst():
+    now = pd.Timestamp("2026-03-28T14:00", tz=BRUSSELS)  # DST starts on the 29th
+
+    start, end = price_window(now)
+
+    assert start == pd.Timestamp("2026-03-27T00:00", tz=BRUSSELS)
+    assert end == pd.Timestamp("2026-03-30T00:00", tz=BRUSSELS)

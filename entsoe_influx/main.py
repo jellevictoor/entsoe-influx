@@ -69,14 +69,44 @@ def price_window(now):
     Whole days keep the daily percentiles complete.
     """
     today = now.tz_convert(BIDDING_ZONE_TZ).normalize()
-    return today - pd.Timedelta(days=1), today + pd.Timedelta(days=2)
+    return today - pd.DateOffset(days=1), today + pd.DateOffset(days=2)
+
+
+def quarter_hours(day_start):
+    """Quarter-hours in the local day starting at day_start (92/96/100 with DST)."""
+    return int(
+        (day_start + pd.DateOffset(days=1) - day_start) / pd.Timedelta(minutes=15)
+    )
+
+
+def imported_quarter_hours(
+    influx_url, influx_token, influx_org, influx_bucket, country_code, start, end
+):
+    """Number of day-ahead prices already stored between start and end."""
+    flux = f"""
+from(bucket: "{influx_bucket}")
+  |> range(start: {start.isoformat()}, stop: {end.isoformat()})
+  |> filter(fn: (r) => r._measurement == "electricity_price")
+  |> filter(fn: (r) => r.country == "{country_code}" and r.price_type == "day_ahead")
+  |> filter(fn: (r) => r._field == "price_eur_mwh")
+  |> count()
+"""
+    with InfluxDBClient(url=influx_url, token=influx_token, org=influx_org) as client:
+        tables = client.query_api().query(flux)
+    return sum(record.get_value() for table in tables for record in table.records)
 
 
 def is_transient(error):
-    """ENTSO-E answers 5xx (often 599) when it is overloaded; those pass."""
-    if isinstance(error, requests.HTTPError):
-        return error.response is not None and error.response.status_code >= 500
-    return isinstance(error, requests.ConnectionError)
+    """ENTSO-E outages surface as 5xx (often 599) or as a 400 whose body reads
+    "An unexpected error occurred" (a backend timeout); those pass."""
+    if isinstance(error, requests.ConnectionError):
+        return True
+    if not isinstance(error, requests.HTTPError) or error.response is None:
+        return False
+    status = error.response.status_code
+    return status >= 500 or (
+        status == 400 and "An unexpected error occurred" in error.response.text
+    )
 
 
 def fetch_day_ahead_prices(client, country_code, start, end):
@@ -224,10 +254,16 @@ def main(
 
     logger.info("Starting ENTSO-E to InfluxDB import")
 
-    # Initialize ENTSO-E client
-    entsoe_client = EntsoePandasClient(api_key=entsoe_api_key)
-
     start, end = price_window(pd.Timestamp.now(tz="UTC"))
+    tomorrow = end - pd.DateOffset(days=1)
+    stored = imported_quarter_hours(
+        influx_url, influx_token, influx_org, influx_bucket, country_code, tomorrow, end
+    )
+    if stored >= quarter_hours(tomorrow):
+        logger.info(f"Prices for {tomorrow.date()} already imported, nothing to do")
+        return
+
+    entsoe_client = EntsoePandasClient(api_key=entsoe_api_key)
 
     logger.info(f"Fetching day-ahead prices for {country_code}")
     logger.info(f"Time range: {start} to {end}")
