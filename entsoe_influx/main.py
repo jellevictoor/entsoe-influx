@@ -5,14 +5,15 @@ Fetches electricity price data from ENTSO-E API and stores it in InfluxDB.
 """
 
 import logging
+import time
 from datetime import timedelta
 
 from dotenv import load_dotenv
 from entsoe import EntsoePandasClient
 from influxdb_client import InfluxDBClient, Point
 from influxdb_client.client.write_api import SYNCHRONOUS
-import numpy as np
 import pandas as pd
+import requests
 from scipy import stats
 import typer
 
@@ -22,6 +23,10 @@ logger = logging.getLogger(__name__)
 # ENTSO-E country codes (examples)
 # Full list: https://transparency.entsoe.eu/content/static_content/Static%20content/web%20api/Guide.html
 COUNTRY_CODE = "BE"
+
+BIDDING_ZONE_TZ = "Europe/Brussels"
+FETCH_ATTEMPTS = 4
+RETRY_DELAY_SECONDS = 30
 
 app = typer.Typer()
 
@@ -57,14 +62,40 @@ def deduplicate_prices(prices):
     return prices.groupby(level=0).agg(pick).sort_index()
 
 
+def price_window(now):
+    """Whole local days from yesterday through tomorrow.
+
+    Yesterday repairs a missed run, tomorrow is the day-ahead auction result.
+    Whole days keep the daily percentiles complete.
+    """
+    today = now.tz_convert(BIDDING_ZONE_TZ).normalize()
+    return today - pd.Timedelta(days=1), today + pd.Timedelta(days=2)
+
+
+def is_transient(error):
+    """ENTSO-E answers 5xx (often 599) when it is overloaded; those pass."""
+    if isinstance(error, requests.HTTPError):
+        return error.response is not None and error.response.status_code >= 500
+    return isinstance(error, requests.ConnectionError)
+
+
 def fetch_day_ahead_prices(client, country_code, start, end):
-    """Fetch day-ahead prices from ENTSO-E API."""
-    try:
-        prices = client.query_day_ahead_prices(country_code, start=start, end=end)
-        return deduplicate_prices(prices) if prices is not None else prices
-    except Exception as e:
-        logger.error(f"Error fetching prices: {e}", exc_info=True)
-        return None
+    """Fetch day-ahead prices from ENTSO-E, retrying transient server errors.
+
+    Errors that outlast the retries propagate, so the run exits non-zero.
+    """
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        try:
+            prices = client.query_day_ahead_prices(country_code, start=start, end=end)
+            return deduplicate_prices(prices) if prices is not None else prices
+        except requests.RequestException as error:
+            if attempt == FETCH_ATTEMPTS or not is_transient(error):
+                raise
+            logger.warning(
+                f"ENTSO-E attempt {attempt}/{FETCH_ATTEMPTS} failed ({error}); "
+                f"retrying in {RETRY_DELAY_SECONDS}s"
+            )
+            time.sleep(RETRY_DELAY_SECONDS)
 
 
 def calculate_daily_percentiles(prices):
@@ -85,10 +116,10 @@ def calculate_daily_percentiles(prices):
         return pd.Series(dtype=float)
 
     # Create a DataFrame to work with
-    df = pd.DataFrame({'price': prices})
+    df = pd.DataFrame({"price": prices})
 
     # Extract date (without time) for grouping - using UTC date
-    df['date'] = df.index.date
+    df["date"] = df.index.date
 
     # Calculate percentile within each day
     def percentile_rank(group):
@@ -96,21 +127,28 @@ def calculate_daily_percentiles(prices):
         # Use scipy.stats.percentileofscore to get percentile (0-100)
         # 'rank' method handles ties by averaging the percentile ranks
         percentiles = [
-            stats.percentileofscore(group['price'].values, value, kind='rank')
-            for value in group['price'].values
+            stats.percentileofscore(group["price"].values, value, kind="rank")
+            for value in group["price"].values
         ]
         return pd.Series(percentiles, index=group.index)
 
     # Apply percentile calculation per day
-    df['percentile'] = df.groupby('date', group_keys=False).apply(percentile_rank)
+    df["percentile"] = df.groupby("date", group_keys=False).apply(percentile_rank)
 
     logger.info(f"Calculated daily percentiles for {len(df['date'].unique())} days")
 
-    return df['percentile']
+    return df["percentile"]
 
 
 def write_to_influxdb(
-    prices, country_code, influx_url, influx_token, influx_org, influx_bucket, tax=0.0, percentiles=None
+    prices,
+    country_code,
+    influx_url,
+    influx_token,
+    influx_org,
+    influx_bucket,
+    tax=0.0,
+    percentiles=None,
 ):
     """Write price data to InfluxDB."""
     # Initialize InfluxDB client
@@ -189,35 +227,32 @@ def main(
     # Initialize ENTSO-E client
     entsoe_client = EntsoePandasClient(api_key=entsoe_api_key)
 
-    # Define time range (last 7 days + next 2 days to include day-ahead forecasts)
-    start = pd.Timestamp.now(tz="UTC") - timedelta(days=7)
-    end = pd.Timestamp.now(tz="UTC") + timedelta(days=2)
+    start, end = price_window(pd.Timestamp.now(tz="UTC"))
 
     logger.info(f"Fetching day-ahead prices for {country_code}")
     logger.info(f"Time range: {start} to {end}")
 
-    # Fetch prices
     prices = fetch_day_ahead_prices(entsoe_client, country_code, start, end)
 
-    if prices is not None and not prices.empty:
-        logger.info(f"Fetched {len(prices)} price points")
+    if prices is None or prices.empty:
+        logger.error(f"ENTSO-E returned no prices for {country_code}")
+        raise typer.Exit(code=1)
 
-        # Calculate daily percentiles
-        percentiles = calculate_daily_percentiles(prices)
+    last_day = prices.index.max().tz_convert(BIDDING_ZONE_TZ).date()
+    logger.info(f"Fetched {len(prices)} price points, through {last_day}")
 
-        # Write to InfluxDB
-        write_to_influxdb(
-            prices,
-            country_code,
-            influx_url,
-            influx_token,
-            influx_org,
-            influx_bucket,
-            tax,
-            percentiles,
-        )
-    else:
-        logger.warning("No data fetched")
+    percentiles = calculate_daily_percentiles(prices)
+
+    write_to_influxdb(
+        prices,
+        country_code,
+        influx_url,
+        influx_token,
+        influx_org,
+        influx_bucket,
+        tax,
+        percentiles,
+    )
 
     logger.info("Import completed")
 
